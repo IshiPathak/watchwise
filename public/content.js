@@ -1,9 +1,14 @@
-
 (() => {
   "use strict";
 
   if (window.__WATCHWISE_V9__) return;
   window.__WATCHWISE_V9__ = true;
+
+  // Printed on load so you can confirm Chrome is running this exact file.
+  const BUILD = "search-broad-1";
+  const DEBUG = true; // Set to false before publishing.
+  const log = (...args) => { if (DEBUG) console.log(...args); };
+  log("WatchWise build:", BUILD);
 
   // SETTINGS
   const SAMPLE_SIZE = 200;
@@ -17,11 +22,14 @@
   let continuation = null;
   let clickTrackingParams = null;
   let selectedCategory = "All";
+  let query = "";
   let nativePlaylist = null;
   let fullLoaded = false;
   let loading = false;
   let loadError = null;
-  let stopped = false;
+  let reportedCount = null; // Video count YouTube shows for the playlist.
+  let stats = { skipped: 0, duplicates: 0 };
+  let runId = 0; // Changes on every reset so older async runs stop.
 
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -84,8 +92,16 @@
   // VIDEO EXTRACTION
   // --------------------------------
 
-  function addVideoData(id, title, thumbnail, duration) {
-    if (!id || !title || videos.has(id)) return;
+  function addVideoData(id, title, thumbnail, duration, channel = "") {
+    if (!id || !title) {
+      stats.skipped++;
+      return;
+    }
+
+    if (videos.has(id)) {
+      stats.duplicates++;
+      return;
+    }
 
     videos.set(id, {
       id,
@@ -93,6 +109,7 @@
       thumbnail: thumbnail ||
         `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
       duration: duration || "",
+      channel: (channel || "").trim(),
       url: `https://www.youtube.com/watch?v=${id}`,
       category: "Other"
     });
@@ -104,7 +121,10 @@
     const id = renderer.videoId;
     const title = getText(renderer.title).trim();
 
-    if (!id || !title) return;
+    if (!id || !title) {
+      stats.skipped++;
+      return;
+    }
 
     const thumbs = renderer.thumbnail?.thumbnails || [];
 
@@ -120,7 +140,26 @@
         )?.thumbnailOverlayTimeStatusRenderer?.text
       );
 
-    addVideoData(id, title, thumbnail, duration);
+    const channel =
+      getText(renderer.shortBylineText) ||
+      getText(renderer.longBylineText);
+
+    addVideoData(id, title, thumbnail, duration, channel);
+  }
+
+  function lockupChannel(lockup) {
+    const rows =
+      lockup.metadata?.lockupMetadataViewModel?.metadata
+        ?.contentMetadataViewModel?.metadataRows;
+
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        const text = getText(row?.metadataParts?.[0]?.text);
+        if (text) return text;
+      }
+    }
+
+    return "";
   }
 
   function addLockupVideo(lockup) {
@@ -184,7 +223,7 @@
       }
     }
 
-    addVideoData(id, title, thumbnail, duration);
+    addVideoData(id, title, thumbnail, duration, lockupChannel(lockup));
   }
 
   function extractVideoFromItem(item) {
@@ -402,7 +441,22 @@
     return null;
   }
 
+  function readReportedCount(data) {
+    try {
+      const json = JSON.stringify(data);
+      const match =
+        json.match(/"([\d,]+) videos?"/) ||
+        json.match(/"text":"([\d,]+)"\},\{"text":" videos?"/);
+
+      return match ? parseInt(match[1].replace(/,/g, ""), 10) : null;
+    } catch {
+      return null;
+    }
+  }
+
   function readInitialPlaylist(data) {
+    reportedCount = readReportedCount(data);
+
     let next = extractOldPlaylist(data);
 
     if (!next) {
@@ -414,8 +468,9 @@
       clickTrackingParams = next.clickTrackingParams;
     }
 
-    console.log("WatchWise initial videos:", videos.size);
-    console.log(
+    log("WatchWise initial videos:", videos.size);
+    log("WatchWise playlist size reported by YouTube:", reportedCount);
+    log(
       "WatchWise playlist continuation:",
       Boolean(continuation)
     );
@@ -577,12 +632,21 @@
     return {
       apiKey,
       context,
-      clientName: config.get("INNERTUBE_CLIENT_NAME") || 1,
+      clientName: config.get("INNERTUBE_CONTEXT_CLIENT_NAME") || 1,
       clientVersion: config.get("INNERTUBE_CLIENT_VERSION") || "",
       visitorData: config.get("VISITOR_DATA"),
       sessionIndex: config.get("SESSION_INDEX"),
       delegatedSessionId: config.get("DELEGATED_SESSION_ID")
     };
+  }
+
+  // YouTube reports whether it treated a request as signed in.
+  function getLoggedInFlag(data) {
+    for (const service of data?.responseContext?.serviceTrackingParams || []) {
+      const param = service.params?.find(x => x.key === "logged_in");
+      if (param) return param.value === "1" ? "yes" : "no";
+    }
+    return "unknown";
   }
 
   // --------------------------------
@@ -592,6 +656,7 @@
   async function fetchNextPage() {
     if (!continuation) return false;
 
+    const run = runId;
     const config = getYouTubeConfig();
     const authHeaders = await getYouTubeAuthHeaders(config);
 
@@ -623,6 +688,16 @@
       };
     }
 
+    // Never log header values: they contain your login credentials.
+    log("WatchWise request:", {
+      headerNames: Object.keys(headers),
+      clientName: headers["X-YouTube-Client-Name"],
+      clientVersion: config.clientVersion,
+      authUser: headers["X-Goog-AuthUser"],
+      tokenLength: oldToken.length,
+      hasClickTracking: Boolean(clickTrackingParams)
+    });
+
     const response = await fetch(endpoint, {
       method: "POST",
       credentials: "include",
@@ -643,6 +718,15 @@
 
     const data = await response.json();
 
+    // A reset happened while waiting: discard this stale page.
+    if (run !== runId) return false;
+
+    const loggedIn = getLoggedInFlag(data);
+    log(
+      "WatchWise response: HTTP", response.status,
+      "| YouTube saw you as signed in:", loggedIn
+    );
+
     // Surface YouTube's own error message instead of a generic parser error.
     const youtubeError = getYouTubeError(data);
 
@@ -650,7 +734,8 @@
       console.error("WatchWise YouTube API error:", youtubeError, data);
 
       throw new Error(
-        `YouTube rejected the continuation request: ${youtubeError}`
+        `YouTube rejected the continuation request: ${youtubeError} ` +
+        `(signed in: ${loggedIn})`
       );
     }
 
@@ -694,7 +779,7 @@
       clickTrackingParams = next.clickTrackingParams;
     }
 
-    console.log(
+    log(
       "WatchWise page:",
       count,
       "new videos;",
@@ -712,17 +797,42 @@
   // ORIGINAL ALGORITHM PRESERVED
   // --------------------------------
 
+  const segmenter =
+    typeof Intl !== "undefined" && Intl.Segmenter
+      ? new Intl.Segmenter(undefined, { granularity: "word" })
+      : null;
+
+  const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+  // All words of a title, lowercase, without numbers. Uses the browser's
+  // word segmenter so languages written without spaces work too.
+  function titleWords(title) {
+    const text = title.toLowerCase().replace(/https?:\/\/\S+/g, " ");
+    const out = [];
+
+    if (segmenter) {
+      for (const part of segmenter.segment(text)) {
+        if (part.isWordLike && !/^\d+$/.test(part.segment)) {
+          out.push(part.segment);
+        }
+      }
+    } else {
+      text
+        .replace(/[^\p{L}\p{N}+# ]/gu, " ")
+        .split(/\s+/)
+        .forEach(word => {
+          if (word && !/^\d+$/.test(word)) out.push(word);
+        });
+    }
+
+    return out;
+  }
+
   function tokenize(title) {
-    const words = title
-      .toLowerCase()
-      .replace(/https?:\/\/\S+/g, " ")
-      .replace(/[^\p{L}\p{N}+# ]/gu, " ")
-      .split(/\s+/)
-      .filter(word =>
-        word.length > 2 &&
-        !STOP_WORDS.has(word) &&
-        !/^\d+$/.test(word)
-      );
+    const words = titleWords(title).filter(word =>
+      word.length > (CJK.test(word) ? 1 : 2) &&
+      !STOP_WORDS.has(word)
+    );
 
     const result = [...words];
 
@@ -731,6 +841,32 @@
     }
 
     return result;
+  }
+
+  // Title words plus the channel name (videos from one channel tend to share a topic).
+  function featureTokens(video) {
+    const tokens = tokenize(video.title);
+
+    if (video.channel) {
+      const token = `ch:${video.channel.toLowerCase()}`;
+      tokens.push(token, token);
+    }
+
+    return tokens;
+  }
+
+  // Phrases of 1-3 words in a title, used to name topics.
+  function titlePhrases(title) {
+    const words = titleWords(title);
+    const phrases = new Set();
+
+    for (let n = 1; n <= 3; n++) {
+      for (let i = 0; i + n <= words.length; i++) {
+        phrases.add(words.slice(i, i + n).join(" "));
+      }
+    }
+
+    return phrases;
   }
 
   function normalize(vector) {
@@ -761,10 +897,10 @@
     return score;
   }
 
-  function vectorize(title) {
+  function vectorize(video) {
     const counts = new Map();
 
-    tokenize(title).forEach(word => {
+    featureTokens(video).forEach(word => {
       if (vocabulary.has(word)) {
         counts.set(word, (counts.get(word) || 0) + 1);
       }
@@ -802,7 +938,7 @@
     const frequency = new Map();
 
     sample.forEach(video => {
-      new Set(tokenize(video.title)).forEach(word => {
+      new Set(featureTokens(video)).forEach(word => {
         frequency.set(word, (frequency.get(word) || 0) + 1);
       });
     });
@@ -810,7 +946,7 @@
     vocabulary = new Map(
       [...frequency.entries()]
         .filter(([word, count]) =>
-          count >= Math.max(2, Math.ceil(sample.length * 0.015)) &&
+          count >= 3 &&
           count <= sample.length * 0.65
         )
         .map(([word, count]) => [
@@ -819,18 +955,27 @@
         ])
     );
 
+    const phraseFrequency = new Map();
+
     const documents = sample.map(video => ({
       video,
-      vector: vectorize(video.title)
+      vector: vectorize(video),
+      phrases: titlePhrases(video.title)
     })).filter(doc => doc.vector.size);
+
+    documents.forEach(doc => {
+      doc.phrases.forEach(phrase => {
+        phraseFrequency.set(phrase, (phraseFrequency.get(phrase) || 0) + 1);
+      });
+    });
 
     if (documents.length < 15) {
       throw new Error("Not enough video titles to discover topics.");
     }
 
     const k = Math.min(
-      8,
-      Math.max(5, Math.round(Math.sqrt(documents.length / 5))),
+      14,
+      Math.max(6, Math.round(Math.sqrt(documents.length / 3))),
       Math.floor(documents.length / 4)
     );
 
@@ -892,40 +1037,103 @@
       if (!changed) break;
     }
 
-    categories = [];
+    // Group documents by cluster.
+    let groups = centers
+      .map((center, cluster) => ({
+        center,
+        members: documents.filter((_, index) => assignments[index] === cluster)
+      }))
+      .filter(group => group.members.length);
 
-    centers.forEach((center, cluster) => {
-      const members = documents.filter(
-        (_, index) => assignments[index] === cluster
-      );
+    const mergeGroups = (a, b) => {
+      const members = [...groups[a].members, ...groups[b].members];
+      groups[a] = { members, center: centroid(members) };
+      groups.splice(b, 1);
+    };
 
-      if (members.length < 4) return;
+    const minSize = Math.max(4, Math.ceil(documents.length * 0.01));
 
-      const scores = new Map();
+    // 1) Merge clusters that are really the same topic.
+    while (groups.length > 1) {
+      let bestA = -1;
+      let bestB = -1;
+      let bestSimilarity = 0;
 
-      members.forEach(doc => {
-        doc.vector.forEach((value, word) => {
-          scores.set(word, (scores.get(word) || 0) + value);
-        });
+      for (let a = 0; a < groups.length; a++) {
+        for (let b = a + 1; b < groups.length; b++) {
+          const score = similarity(groups[a].center, groups[b].center);
+
+          if (score > bestSimilarity) {
+            bestSimilarity = score;
+            bestA = a;
+            bestB = b;
+          }
+        }
+      }
+
+      if (bestSimilarity < MERGE_SIMILARITY) break;
+      mergeGroups(bestA, bestB);
+    }
+
+    // 2) Keep a few broad topics: absorb the smallest group into its closest
+    //    match until at most MAX_CATEGORIES remain and none is a fragment.
+    while (groups.length > 1) {
+      let smallest = 0;
+
+      groups.forEach((group, index) => {
+        if (group.members.length < groups[smallest].members.length) {
+          smallest = index;
+        }
       });
 
-      const keywords = [...scores.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 2)
-        .map(([word]) => word.replace(/_/g, " "));
+      const tooMany = groups.length > MAX_CATEGORIES;
+      const fragment = groups[smallest].members.length < minSize;
 
-      if (!keywords.length) return;
+      if (!tooMany && !fragment) break;
 
-      const name = keywords.map(word =>
-        word.charAt(0).toUpperCase() + word.slice(1)
-      ).join(" & ");
+      let partner = -1;
+      let partnerSimilarity = -1;
 
-      categories.push({
-        name,
-        centroid: center
+      groups.forEach((group, index) => {
+        if (index === smallest) return;
+        const score = similarity(groups[smallest].center, group.center);
+
+        if (score > partnerSimilarity) {
+          partnerSimilarity = score;
+          partner = index;
+        }
       });
-    });
 
+      mergeGroups(Math.min(smallest, partner), Math.max(smallest, partner));
+    }
+
+    const nameOf = group =>
+      nameTopic(group.members, phraseFrequency, documents.length) ||
+      keywordName(group.members);
+
+    let named = groups
+      .filter(group => group.members.length >= minSize)
+      .map(group => ({ group, name: nameOf(group) }));
+
+    // Topics that ended up with the same name are the same topic: merge them.
+    for (let i = 0; i < named.length; i++) {
+      for (let j = named.length - 1; j > i; j--) {
+        if (named[i].name === named[j].name) {
+          const members = [...named[i].group.members, ...named[j].group.members];
+          named[i].group = { members, center: centroid(members) };
+          named[i].name = nameOf(named[i].group);
+          named.splice(j, 1);
+          j = named.length;
+        }
+      }
+    }
+
+    categories = named.map(({ group, name }) => ({
+      name,
+      centroid: group.center
+    }));
+
+    // Last resort: keep any remaining duplicate names distinct.
     const usedNames = new Set();
 
     categories.forEach(category => {
@@ -942,9 +1150,130 @@
     });
   }
 
+  const MERGE_SIMILARITY = 0.5;
+  const MAX_CATEGORIES = 7;
+
+  const capitalize = text =>
+    text
+      .split(" ")
+      .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+      .join(" ")
+      .replace(
+        /(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]) (?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu,
+        ""
+      );
+
+  // Fallback name from the cluster's strongest keywords.
+  function keywordName(members) {
+    const scores = new Map();
+
+    members.forEach(doc => {
+      doc.vector.forEach((value, word) => {
+        scores.set(word, (scores.get(word) || 0) + value);
+      });
+    });
+
+    const keywords = [...scores.entries()]
+      .filter(([word]) => !word.startsWith("ch:"))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([word]) => capitalize(word.replace(/_/g, " ")));
+
+    return keywords.length ? keywords.join(" & ") : "Topic";
+  }
+
+  // Name a topic after the phrase its titles share and other titles lack,
+  // for example "Study With Me". No predefined topic list is used.
+  function nameTopic(members, phraseFrequency, total) {
+    const counts = new Map();
+
+    members.forEach(doc => {
+      doc.phrases.forEach(phrase => {
+        counts.set(phrase, (counts.get(phrase) || 0) + 1);
+      });
+    });
+
+    const candidates = [];
+
+    counts.forEach((count, phrase) => {
+      const coverage = count / members.length;
+      if (count < 3 || coverage < 0.05) return;
+
+      const words = phrase.split(" ");
+
+      if (
+        words.length === 1 &&
+        (STOP_WORDS.has(phrase) ||
+          phrase.length < (CJK.test(phrase) ? 2 : 3))
+      ) {
+        return;
+      }
+
+      const lift = coverage / ((phraseFrequency.get(phrase) || count) / total);
+      if (lift < 2) return;
+
+      candidates.push({
+        phrase,
+        words,
+        coverage,
+        score: coverage * Math.log2(lift)
+      });
+    });
+
+    if (!candidates.length) return null;
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    // Prefer the longest phrase that contains the best one and is nearly as common.
+    const extend = best => {
+      let result = best;
+
+      candidates.forEach(candidate => {
+        if (
+          candidate.words.length > result.words.length &&
+          candidate.coverage >= best.coverage * 0.6 &&
+          ` ${candidate.phrase} `.includes(` ${best.phrase} `)
+        ) {
+          result = candidate;
+        }
+      });
+
+      return result;
+    };
+
+    const first = extend(candidates[0]);
+    const parts = [first.phrase];
+
+    const unrelated = candidates.filter(candidate =>
+      !candidate.words.some(word => first.words.includes(word))
+    );
+
+    const second = unrelated.find(
+      candidate => candidate.coverage >= Math.max(0.08, first.coverage * 0.5)
+    );
+
+    if (second) {
+      let best = second;
+
+      unrelated.forEach(candidate => {
+        if (
+          candidate.words.length > best.words.length &&
+          candidate.coverage >= second.coverage * 0.6 &&
+          ` ${candidate.phrase} `.includes(` ${second.phrase} `)
+        ) {
+          best = candidate;
+        }
+      });
+
+      parts.push(best.phrase);
+    }
+
+    return parts.map(capitalize).join(" & ");
+  }
+
   function classifyVideos() {
     videos.forEach(video => {
-      const vector = vectorize(video.title);
+      const vector = vectorize(video);
 
       let best = null;
       let bestScore = -1;
@@ -959,7 +1288,7 @@
       });
 
       video.category =
-        best && bestScore >= 0.10
+        best && bestScore >= 0.06
           ? best.name
           : "Other";
     });
@@ -1046,6 +1375,33 @@
     controls.append(rescan, toggle);
     header.append(info, controls);
 
+    const search = document.createElement("div");
+    search.className = "ww-search";
+
+    const searchInput = document.createElement("input");
+    searchInput.className = "ww-search-input";
+    searchInput.type = "search";
+    searchInput.placeholder = "Search your videos, e.g. \u201cstudy with me\u201d";
+    searchInput.setAttribute("aria-label", "Search your Watch Later videos");
+
+    // Keep YouTube's keyboard shortcuts from reacting while typing here.
+    ["keydown", "keypress", "keyup"].forEach(type => {
+      searchInput.addEventListener(type, event => event.stopPropagation());
+    });
+
+    let searchTimer = null;
+
+    searchInput.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+
+      searchTimer = setTimeout(() => {
+        query = searchInput.value.trim();
+        render();
+      }, 150);
+    });
+
+    search.appendChild(searchInput);
+
     const progress = document.createElement("div");
     progress.className = "ww-progress";
 
@@ -1059,7 +1415,7 @@
     const grid = document.createElement("div");
     grid.className = "ww-grid";
 
-    root.append(header, progress, filters, grid);
+    root.append(header, progress, search, filters, grid);
 
     native.parentElement.insertBefore(root, native);
     native.classList.add("ww-native-hidden");
@@ -1089,19 +1445,31 @@
   // VIDEO RENDERING
   // --------------------------------
 
-  function makeChip(label) {
+  function makeChip(label, count = null) {
     const button = document.createElement("button");
 
     button.className = "ww-chip";
     button.type = "button";
     button.textContent = label;
 
-    if (selectedCategory === label) {
+    if (count !== null) {
+      const badge = document.createElement("span");
+      badge.textContent = ` ${count}`;
+      badge.style.opacity = "0.6";
+      button.appendChild(badge);
+    }
+
+    if (selectedCategory === label && !query) {
       button.classList.add("ww-active");
     }
 
     button.addEventListener("click", () => {
       selectedCategory = label;
+      query = "";
+
+      const input = document.querySelector("#watchwise-root .ww-search-input");
+      if (input) input.value = "";
+
       render();
     });
 
@@ -1118,18 +1486,42 @@
     filters.replaceChildren();
     grid.replaceChildren();
 
-    filters.appendChild(makeChip("All"));
-
-    categories.forEach(category => {
-      filters.appendChild(makeChip(category.name));
+    const counts = new Map();
+    videos.forEach(video => {
+      counts.set(video.category, (counts.get(video.category) || 0) + 1);
     });
 
-    filters.appendChild(makeChip("Other"));
+    const names = [...new Set(categories.map(c => c.name))]
+      .sort((a, b) => (counts.get(b) || 0) - (counts.get(a) || 0));
 
-    const selected = [...videos.values()].filter(video =>
-      selectedCategory === "All" ||
-      video.category === selectedCategory
-    );
+    filters.appendChild(makeChip("All", videos.size));
+
+    names.forEach(name => {
+      filters.appendChild(makeChip(name, counts.get(name) || 0));
+    });
+
+    filters.appendChild(makeChip("Other", counts.get("Other") || 0));
+
+    // A search looks through every video; otherwise the chip decides.
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+
+    const selected = [...videos.values()].filter(video => {
+      if (terms.length) {
+        const text = `${video.title} ${video.channel}`.toLowerCase();
+        return terms.every(term => text.includes(term));
+      }
+
+      return selectedCategory === "All" || video.category === selectedCategory;
+    });
+
+    if (!selected.length) {
+      const empty = document.createElement("p");
+      empty.className = "ww-empty";
+      empty.textContent = terms.length
+        ? "No videos match your search."
+        : "No videos in this category.";
+      grid.appendChild(empty);
+    }
 
     const fragment = document.createDocumentFragment();
 
@@ -1174,10 +1566,15 @@
     let message =
       `${selected.length} videos shown · ${videos.size} collected`;
 
+    if (terms.length) message += ` · searching “${query}”`;
+
     if (loading) {
       message += " · Indexing the rest in the background";
     } else if (fullLoaded) {
-      message += " · Playlist fully indexed";
+      message +=
+        reportedCount && videos.size < reportedCount
+          ? ` · Indexed all ${videos.size} visible videos (YouTube counts ${reportedCount}; unavailable videos are hidden)`
+          : " · Playlist fully indexed";
     } else if (loadError) {
       message += ` · ${loadError}`;
     }
@@ -1198,14 +1595,16 @@
       return;
     }
 
+    const run = runId;
     loading = true;
     let pages = 0;
 
     try {
-      while (continuation && pages < MAX_PAGES && !stopped) {
+      while (continuation && pages < MAX_PAGES && run === runId) {
         const previousCount = videos.size;
 
         await fetchNextPage();
+        if (run !== runId) return;
 
         if (videos.size <= previousCount) {
           throw new Error(
@@ -1228,29 +1627,61 @@
         await sleep(PAGE_DELAY);
       }
 
-      if (continuation && !stopped) {
+      if (continuation && run === runId) {
         throw new Error(
           "Stopped at the safety limit. The playlist may be larger than expected."
         );
       }
 
-      if (!stopped) {
+      if (run === runId) {
         fullLoaded = true;
-        classifyVideos();
         loadError = null;
 
-        console.log(
+        // Rebuild topics from the COMPLETE collection, not the first sample.
+        try {
+          discoverTopics([...videos.values()]);
+          if (
+            selectedCategory !== "All" &&
+            selectedCategory !== "Other" &&
+            !categories.some(c => c.name === selectedCategory)
+          ) {
+            selectedCategory = "All";
+          }
+        } catch (topicError) {
+          console.error("WatchWise topic discovery failed:", topicError);
+          loadError = `Topic discovery failed: ${topicError.message}`;
+        }
+
+        classifyVideos();
+
+        const sizes = {};
+        videos.forEach(v => {
+          sizes[v.category] = (sizes[v.category] || 0) + 1;
+        });
+
+        log("WatchWise categories from", videos.size, "videos:", sizes);
+        log(
+          "WatchWise collection check: collected", videos.size,
+          "| YouTube reports", reportedCount,
+          "| skipped items", stats.skipped,
+          "| duplicates", stats.duplicates
+        );
+
+        log(
           "WatchWise: Full playlist indexed:",
           videos.size
         );
       }
 
     } catch (error) {
+      if (run !== runId) return;
       console.error("WatchWise indexing error:", error);
       loadError = error.message;
     } finally {
-      loading = false;
-      render();
+      if (run === runId) {
+        loading = false;
+        render();
+      }
     }
   }
 
@@ -1264,6 +1695,8 @@
     const root = createInterface();
     if (!root) return;
 
+    const run = runId;
+
     try {
       let data = window.ytInitialData;
 
@@ -1271,6 +1704,8 @@
         await sleep(300);
         data = window.ytInitialData;
       }
+
+      if (run !== runId) return;
 
       if (!data) {
         throw new Error("YouTube page data was unavailable.");
@@ -1291,6 +1726,7 @@
         pages < 20
       ) {
         await fetchNextPage();
+        if (run !== runId) return;
         pages++;
       }
 
@@ -1322,6 +1758,7 @@
       }
 
     } catch (error) {
+      if (run !== runId) return;
       console.error("WatchWise initialization:", error);
       loadError = error.message;
       setStatus(`Unable to initialize: ${error.message}`);
@@ -1333,7 +1770,7 @@
   // --------------------------------
 
   function reset() {
-    stopped = true;
+    runId++;
 
     nativePlaylist?.classList.remove("ww-native-hidden");
 
@@ -1344,6 +1781,8 @@
 
     categories = [];
     vocabulary = new Map();
+    reportedCount = null;
+    stats = { skipped: 0, duplicates: 0 };
 
     continuation = null;
     clickTrackingParams = null;
@@ -1351,9 +1790,9 @@
     fullLoaded = false;
     loading = false;
     loadError = null;
-    stopped = false;
 
     selectedCategory = "All";
+    query = "";
     nativePlaylist = null;
   }
 
@@ -1368,7 +1807,35 @@
     }
   }
 
-  setTimeout(initialize, 1200);
+  if (DEBUG) {
+    // In the console run: copy(WatchWiseDebug.report())
+    window.WatchWiseDebug = {
+      report() {
+        const all = [...videos.values()];
+        const counts = {};
+        all.forEach(v => { counts[v.category] = (counts[v.category] || 0) + 1; });
+
+        const pick = (list, n) =>
+          [...list].sort(() => Math.random() - 0.5).slice(0, n)
+            .map(v => `${v.title} | ${v.channel || "?"}`);
+
+        return JSON.stringify({
+          build: BUILD,
+          total: all.length,
+          withChannel: all.filter(v => v.channel).length,
+          counts,
+          otherSample: pick(all.filter(v => v.category === "Other"), 40),
+          perCategory: Object.fromEntries(
+            Object.keys(counts)
+              .filter(name => name !== "Other")
+              .map(name => [name, pick(all.filter(v => v.category === name), 5)])
+          )
+        }, null, 1);
+      }
+    };
+  }
+
+  navigationTimer = setTimeout(initialize, 1200);
 
   document.addEventListener(
     "yt-navigate-finish",
