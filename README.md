@@ -1,16 +1,29 @@
-# React + Vite
+# WatchWise 🎬
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+**Organise your YouTube Watch Later, your way.**
 
-Currently, two official plugins are available:
+WatchWise is a Chrome extension that turns your YouTube Watch Later playlist into an organised, filterable video library.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+### ✨ Features
+- Automatically categorises saved videos.
+- Filter videos using category chips.
+- YouTube-inspired browsing interface.
+- Designed to support large playlists.
 
-## React Compiler
+### 🛠️ Built With
+- React
+- JavaScript
+- HTML & CSS
+- Chrome Extensions API
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### 🚀 Installation
+1. Clone this repository.
+2. Open `chrome://extensions` in Chrome.
+3. Enable **Developer mode**.
+4. Click **Load unpacked** and select the project folder.
 
-## Expanding the Oxlint configuration
+### 📌 Status
+Currently under development.
+I'm also working towards publishing WatchWise on the Chrome Web Store so anyone can install it easily.
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+**Save videos. Skip the scrolling. Watch smarter.**
