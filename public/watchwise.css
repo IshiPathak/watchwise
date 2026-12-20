@@ -265,3 +265,89 @@
   color: var(--yt-spec-text-secondary, #aaa);
   font-size: 14px;
 }
+
+/* Three-dot menu on each video */
+#watchwise-root .ww-card-details {
+  position: relative;
+  padding-right: 30px;
+}
+
+#watchwise-root .ww-card-menu-btn {
+  position: absolute;
+  top: 2px;
+  right: -6px;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--yt-spec-text-primary, #f1f1f1);
+  font-size: 20px;
+  line-height: 32px;
+  cursor: pointer;
+}
+
+#watchwise-root .ww-card-menu-btn:hover {
+  background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.1));
+}
+
+#watchwise-root .ww-menu {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  z-index: 30;
+  min-width: 220px;
+  padding: 8px 0;
+  border-radius: 12px;
+  background: var(--yt-spec-menu-background, #282828);
+  color: var(--yt-spec-text-primary, #f1f1f1);
+  box-shadow: 0 4px 32px rgba(0, 0, 0, 0.4);
+  cursor: default;
+}
+
+#watchwise-root .ww-menu-item {
+  display: block;
+  width: 100%;
+  padding: 10px 16px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+#watchwise-root .ww-menu-item:hover:not(:disabled) {
+  background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.1));
+}
+
+#watchwise-root .ww-menu-item:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+#watchwise-root .ww-menu-item.ww-danger {
+  color: #ff6464;
+}
+
+#watchwise-root .ww-menu-note {
+  margin: 0;
+  padding: 8px 16px;
+  color: var(--yt-spec-text-secondary, #aaa);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* WatchWise switched off: only a small bar with the switch remains */
+#watchwise-root.ww-off > :not(.ww-heading),
+#watchwise-root.ww-off .ww-eyebrow,
+#watchwise-root.ww-off .ww-status,
+#watchwise-root.ww-off .ww-diag,
+#watchwise-root.ww-off .ww-controls > :not(.ww-power) {
+  display: none !important;
+}
+
+#watchwise-root.ww-off .ww-heading {
+  margin-bottom: 0;
+}

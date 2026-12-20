@@ -5,8 +5,8 @@
   window.__WATCHWISE_V9__ = true;
 
   // Printed on load so you can confirm Chrome is running this exact file.
-  const BUILD = "search-broad-1";
-  const DEBUG = true; // Set to false before publishing.
+  const BUILD = "1.1.0";
+  const DEBUG = false; // true prints extra console logs and enables WatchWiseDebug.report().
   const log = (...args) => { if (DEBUG) console.log(...args); };
   log("WatchWise build:", BUILD);
 
@@ -29,6 +29,18 @@
   let loadError = null;
   let reportedCount = null; // Video count YouTube shows for the playlist.
   let stats = { skipped: 0, duplicates: 0 };
+  // The on/off choice is remembered between visits.
+  let enabled = (() => {
+    try {
+      return localStorage.getItem("watchwise:enabled") !== "0";
+    } catch {
+      return true;
+    }
+  })();
+
+  let openMenu = null; // The card menu that is currently open.
+  let authVariant = 0; // 0: classic sign-in hash, 1: includes the user session id
+  let diag = {};
   let runId = 0; // Changes on every reset so older async runs stop.
 
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -92,7 +104,7 @@
   // VIDEO EXTRACTION
   // --------------------------------
 
-  function addVideoData(id, title, thumbnail, duration, channel = "") {
+  function addVideoData(id, title, thumbnail, duration, channel = "", setVideoId = "") {
     if (!id || !title) {
       stats.skipped++;
       return;
@@ -110,6 +122,7 @@
         `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
       duration: duration || "",
       channel: (channel || "").trim(),
+      setVideoId: setVideoId || "",
       url: `https://www.youtube.com/watch?v=${id}`,
       category: "Other"
     });
@@ -144,7 +157,7 @@
       getText(renderer.shortBylineText) ||
       getText(renderer.longBylineText);
 
-    addVideoData(id, title, thumbnail, duration, channel);
+    addVideoData(id, title, thumbnail, duration, channel, renderer.setVideoId);
   }
 
   function lockupChannel(lockup) {
@@ -454,8 +467,25 @@
     }
   }
 
+  // Describes the shape of a response without logging any video content.
+  function describeData(data) {
+    try {
+      return {
+        topLevelKeys: Object.keys(data || {}).slice(0, 12),
+        playlistLists: findAll(data, "playlistVideoListRenderer").map(list => ({
+          items: list?.contents?.length,
+          firstItemKeys: Object.keys(list?.contents?.[0] || {})
+        })),
+        sectionLists: findAll(data, "sectionListRenderer").length,
+        youtubeMessage: getYouTubeError(data)
+      };
+    } catch (error) {
+      return String(error);
+    }
+  }
+
   function readInitialPlaylist(data) {
-    reportedCount = readReportedCount(data);
+    reportedCount = readReportedCount(data) ?? reportedCount;
 
     let next = extractOldPlaylist(data);
 
@@ -466,6 +496,10 @@
     if (next) {
       continuation = next.token;
       clickTrackingParams = next.clickTrackingParams;
+    }
+
+    if (videos.size === 0) {
+      console.warn("WatchWise diagnostic (no videos found):", describeData(data));
     }
 
     log("WatchWise initial videos:", videos.size);
@@ -503,7 +537,7 @@
       .join("");
   }
 
-  async function getYouTubeAuthHeaders(config) {
+  async function getYouTubeAuthHeaders(config, withUser = false) {
     const origin = location.origin;
     const timestamp = Math.floor(Date.now() / 1000);
 
@@ -520,12 +554,16 @@
 
       if (!cookieValue) continue;
 
+      const user = withUser && config.userSessionId;
+
       const hash = await sha1Hex(
-        `${timestamp} ${cookieValue} ${origin}`
+        user
+          ? `${config.userSessionId} ${timestamp} ${cookieValue} ${origin}`
+          : `${timestamp} ${cookieValue} ${origin}`
       );
 
       authorizationParts.push(
-        `${scheme} ${timestamp}_${hash}`
+        `${scheme} ${timestamp}_${hash}${user ? "_u" : ""}`
       );
     }
 
@@ -636,7 +674,20 @@
       clientVersion: config.get("INNERTUBE_CLIENT_VERSION") || "",
       visitorData: config.get("VISITOR_DATA"),
       sessionIndex: config.get("SESSION_INDEX"),
-      delegatedSessionId: config.get("DELEGATED_SESSION_ID")
+      delegatedSessionId: config.get("DELEGATED_SESSION_ID"),
+      userSessionId: (() => {
+        const direct = config.get("USER_SESSION_ID");
+        if (direct) return String(direct);
+
+        // DATASYNC_ID looks like "delegated||user" or "user||".
+        const sync = config.get("DATASYNC_ID");
+        if (typeof sync === "string") {
+          const parts = sync.split("||");
+          return parts[1] || parts[0] || null;
+        }
+
+        return null;
+      })()
     };
   }
 
@@ -653,77 +704,151 @@
   // BACKGROUND PAGE REQUEST
   // --------------------------------
 
+  // First page straight from YouTube's API. Page data (ytInitialData) is only
+  // filled on a fresh page load, so it can be missing or stale after you
+  // navigate to Watch Later from another YouTube page, or after Rescan.
+  const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  // One authenticated request to YouTube's browse API. Retries temporary
+  // failures, and if YouTube treats the request as signed out it retries once
+  // with the user-session variant of the sign-in hash.
+  async function postBrowse(extra, path = "browse") {
+    const config = getYouTubeConfig();
+
+    const endpoint =
+      `/youtubei/v1/${path}?prettyPrint=false&key=${encodeURIComponent(config.apiKey)}`;
+
+    const send = async variant => {
+      const authHeaders = await getYouTubeAuthHeaders(config, variant === 1);
+
+      const headers = {
+        "Content-Type": "application/json",
+        "X-YouTube-Client-Name": String(config.clientName),
+        "X-YouTube-Client-Version": config.clientVersion,
+        ...authHeaders
+      };
+
+      if (config.visitorData) {
+        headers["X-Goog-Visitor-Id"] = config.visitorData;
+      }
+
+      let lastError = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const response = await fetch(endpoint, {
+            method: "POST",
+            credentials: "include",
+            cache: "no-store",
+            headers,
+            body: JSON.stringify({ context: config.context, ...extra }),
+            referrer: location.href
+          });
+
+          if (response.status === 429 || response.status >= 500) {
+            lastError = new Error(`YouTube API returned HTTP ${response.status}`);
+            if (attempt < 2) await sleepMs(500 * (attempt + 1));
+            continue;
+          }
+
+          if (!response.ok) {
+            const text = await response.text().catch(() => "");
+            const error = new Error(
+              `YouTube API returned HTTP ${response.status}: ${text.slice(0, 200)}`
+            );
+            error.fatal = true;
+            throw error;
+          }
+
+          return { data: await response.json(), status: response.status };
+        } catch (error) {
+          if (error.fatal) throw error;
+          lastError = error;
+          if (attempt < 2) await sleepMs(500 * (attempt + 1));
+        }
+      }
+
+      throw lastError || new Error("YouTube request failed.");
+    };
+
+    const signedOut = result =>
+      getLoggedInFlag(result.data) === "no" ||
+      Boolean(getYouTubeError(result.data));
+
+    let result = await send(authVariant);
+
+    if (authVariant === 0 && config.userSessionId && signedOut(result)) {
+      try {
+        const second = await send(1);
+
+        if (!signedOut(second)) {
+          authVariant = 1;
+          result = second;
+          log("WatchWise: using the user-session sign-in variant");
+        }
+      } catch (error) {
+        log("WatchWise: sign-in variant retry failed:", error.message);
+      }
+    }
+
+    diag.authVariant = authVariant;
+    diag.hasUserSessionId = Boolean(config.userSessionId);
+    diag.lastSignedIn = getLoggedInFlag(result.data);
+
+    return result;
+  }
+
+  // First page from YouTube's API. Page data (ytInitialData) is only filled
+  // on a fresh page load, so it can be missing or stale after navigation.
+  async function fetchFirstPage() {
+    const { data, status } = await postBrowse({ browseId: "VLWL" });
+
+    log(
+      "WatchWise first page: HTTP", status,
+      "| signed in:", getLoggedInFlag(data)
+    );
+
+    return data;
+  }
+
+  // Fresh page HTML, authenticated by your cookies alone.
+  async function fetchPageHtmlData() {
+    const response = await fetch("/playlist?list=WL", {
+      credentials: "include",
+      cache: "no-store"
+    });
+
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const html = await response.text();
+    const match = html.match(/ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
+
+    if (!match) throw new Error("page data was not found in the page HTML");
+
+    return JSON.parse(match[1]);
+  }
+
   async function fetchNextPage() {
     if (!continuation) return false;
 
     const run = runId;
-    const config = getYouTubeConfig();
-    const authHeaders = await getYouTubeAuthHeaders(config);
-
     const oldToken = continuation;
     const oldCount = videos.size;
 
-    const endpoint =
-      `/youtubei/v1/browse?prettyPrint=false&key=${encodeURIComponent(config.apiKey)}`;
-
-    const headers = {
-      "Content-Type": "application/json",
-      "X-YouTube-Client-Name": String(config.clientName),
-      "X-YouTube-Client-Version": config.clientVersion,
-      ...authHeaders
-    };
-
-    if (config.visitorData) {
-      headers["X-Goog-Visitor-Id"] = config.visitorData;
-    }
-
-    const body = {
-      context: config.context,
-      continuation: oldToken
-    };
+    const body = { continuation: oldToken };
 
     if (clickTrackingParams) {
-      body.clickTracking = {
-        clickTrackingParams
-      };
+      body.clickTracking = { clickTrackingParams };
     }
 
-    // Never log header values: they contain your login credentials.
-    log("WatchWise request:", {
-      headerNames: Object.keys(headers),
-      clientName: headers["X-YouTube-Client-Name"],
-      clientVersion: config.clientVersion,
-      authUser: headers["X-Goog-AuthUser"],
-      tokenLength: oldToken.length,
-      hasClickTracking: Boolean(clickTrackingParams)
-    });
-
-    const response = await fetch(endpoint, {
-      method: "POST",
-      credentials: "include",
-      cache: "no-store",
-      headers,
-      body: JSON.stringify(body),
-      referrer: location.href
-    });
-
-    if (!response.ok) {
-      const responseText = await response.text().catch(() => "");
-
-      throw new Error(
-        `YouTube API returned HTTP ${response.status}: ` +
-        responseText.slice(0, 250)
-      );
-    }
-
-    const data = await response.json();
+    const { data, status } = await postBrowse(body);
 
     // A reset happened while waiting: discard this stale page.
     if (run !== runId) return false;
 
     const loggedIn = getLoggedInFlag(data);
     log(
-      "WatchWise response: HTTP", response.status,
+      "WatchWise response: HTTP", status,
       "| YouTube saw you as signed in:", loggedIn
     );
 
@@ -753,13 +878,20 @@
       );
     }
 
+    const knownBefore = stats.duplicates + stats.skipped;
     const count = extractVideosFromItems(items);
     const next = continuationFromItems(items);
 
-    if (count === 0) {
+    // A page of only duplicates or hidden videos is fine; an unrecognised
+    // layout is not.
+    if (
+      count === 0 &&
+      stats.duplicates + stats.skipped === knownBefore &&
+      items.some(item => !item?.continuationItemRenderer)
+    ) {
       console.error(
         "WatchWise received continuation items but found no playlist videos:",
-        items
+        describeData({ items })
       );
 
       throw new Error(
@@ -1372,7 +1504,12 @@
       initialize();
     });
 
-    controls.append(rescan, toggle);
+    const power = document.createElement("button");
+    power.className = "ww-view-btn ww-power";
+    power.type = "button";
+    power.addEventListener("click", () => setEnabled(!enabled));
+
+    controls.append(power, rescan, toggle);
     header.append(info, controls);
 
     const search = document.createElement("div");
@@ -1418,7 +1555,14 @@
     root.append(header, progress, search, filters, grid);
 
     native.parentElement.insertBefore(root, native);
-    native.classList.add("ww-native-hidden");
+
+    if (enabled) {
+      native.classList.add("ww-native-hidden");
+    } else {
+      root.classList.add("ww-off");
+    }
+
+    syncPowerButton(root);
 
     return root;
   }
@@ -1442,8 +1586,235 @@
   }
 
   // --------------------------------
+  // CARD MENU (the three dots)
+  // --------------------------------
+
+  async function removeFromWatchLater(video) {
+    const action = video.setVideoId
+      ? { action: "ACTION_REMOVE_VIDEO", setVideoId: video.setVideoId }
+      : { action: "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", removedVideoId: video.id };
+
+    const { data } = await postBrowse(
+      { playlistId: "WL", actions: [action] },
+      "browse/edit_playlist"
+    );
+
+    if (data?.status !== "STATUS_SUCCEEDED") {
+      throw new Error(
+        getYouTubeError(data) ||
+        `YouTube did not confirm the removal (${data?.status || "no status"})`
+      );
+    }
+
+    videos.delete(video.id);
+    if (reportedCount) reportedCount--;
+    render();
+  }
+
+  function closeMenu() {
+    if (openMenu) openMenu.remove();
+    openMenu = null;
+  }
+
+  function buildMenu(video) {
+    const menu = document.createElement("div");
+    menu.className = "ww-menu";
+    menu.dataset.id = video.id;
+    menu.setAttribute("role", "menu");
+
+    // Clicks inside the menu must not open the video (cards are links).
+    menu.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+
+    const item = (label, danger = false) => {
+      const button = document.createElement("button");
+      button.className = "ww-menu-item" + (danger ? " ww-danger" : "");
+      button.type = "button";
+      button.setAttribute("role", "menuitem");
+      button.textContent = label;
+      return button;
+    };
+
+    const showMain = () => {
+      const copy = item("Copy link");
+      const remove = item("Remove from Watch Later", true);
+
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(video.url);
+          copy.textContent = "Link copied";
+          setTimeout(closeMenu, 700);
+        } catch {
+          window.prompt("Copy this link:", video.url);
+          closeMenu();
+        }
+      });
+
+      remove.addEventListener("click", showConfirm);
+      menu.replaceChildren(copy, remove);
+    };
+
+    const showConfirm = () => {
+      const note = document.createElement("p");
+      note.className = "ww-menu-note";
+      note.textContent = "Remove this video from your Watch Later playlist?";
+
+      const yes = item("Remove", true);
+      const no = item("Cancel");
+
+      yes.addEventListener("click", async () => {
+        yes.disabled = true;
+        yes.textContent = "Removing...";
+
+        try {
+          await removeFromWatchLater(video);
+          closeMenu();
+        } catch (error) {
+          console.error("WatchWise remove failed:", error);
+          note.textContent = `Couldn't remove it: ${error.message}`;
+          yes.disabled = false;
+          yes.textContent = "Try again";
+        }
+      });
+
+      no.addEventListener("click", showMain);
+      menu.replaceChildren(note, yes, no);
+    };
+
+    showMain();
+    return menu;
+  }
+
+  function createMenuButton(video, host) {
+    const button = document.createElement("button");
+    button.className = "ww-card-menu-btn";
+    button.type = "button";
+    button.textContent = "\u22EE";
+    button.setAttribute("aria-label", `More options for ${video.title}`);
+    button.setAttribute("aria-haspopup", "menu");
+
+    button.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (openMenu && openMenu.dataset.id === video.id) {
+        closeMenu();
+        return;
+      }
+
+      closeMenu();
+      openMenu = buildMenu(video);
+      host.appendChild(openMenu);
+    });
+
+    return button;
+  }
+
+  document.addEventListener("click", event => {
+    if (
+      openMenu &&
+      !openMenu.contains(event.target) &&
+      !event.target.closest?.(".ww-card-menu-btn")
+    ) {
+      closeMenu();
+    }
+  }, true);
+
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closeMenu();
+  });
+
+  // --------------------------------
+  // ON / OFF SWITCH
+  // --------------------------------
+
+  function syncPowerButton(root) {
+    const button = root?.querySelector(".ww-power");
+    if (!button) return;
+
+    button.textContent = enabled ? "Turn off" : "Turn on WatchWise";
+    button.title = enabled
+      ? "Show YouTube\u2019s normal Watch Later list"
+      : "Organize this playlist with WatchWise";
+    button.setAttribute("aria-pressed", String(enabled));
+  }
+
+  function setEnabled(next) {
+    enabled = next;
+
+    try {
+      localStorage.setItem("watchwise:enabled", next ? "1" : "0");
+    } catch {
+      // Storage can be unavailable; the choice then lasts for this visit only.
+    }
+
+    closeMenu();
+
+    const root = document.getElementById("watchwise-root");
+
+    if (!next) {
+      runId++; // Stop any indexing that is still running.
+      loading = false;
+      nativePlaylist?.classList.remove("ww-native-hidden");
+      root?.classList.add("ww-off");
+      syncPowerButton(root);
+      return;
+    }
+
+    if (root && videos.size > 0 && fullLoaded) {
+      root.classList.remove("ww-off");
+      nativePlaylist?.classList.add("ww-native-hidden");
+      syncPowerButton(root);
+      render();
+      return;
+    }
+
+    // Nothing usable was loaded yet: start fresh.
+    reset();
+    initialize();
+  }
+
+  // --------------------------------
   // VIDEO RENDERING
   // --------------------------------
+
+  // Search: ignores filler words ("with", "me"), matches word beginnings so
+  // "study" also finds "studying", and lists exact-phrase matches first.
+  function runSearch(text) {
+    const queryWords = titleWords(text);
+    const content = queryWords.filter(word =>
+      CJK.test(word) || (word.length > 2 && !STOP_WORDS.has(word))
+    );
+
+    const needed = content.length ? content : queryWords;
+    const phrase = queryWords.join(" ");
+    const exact = [];
+    const related = [];
+
+    videos.forEach(video => {
+      if (!video._searchWords) {
+        video._searchWords = titleWords(`${video.title} ${video.channel}`);
+        video._searchText = video._searchWords.join(" ");
+      }
+
+      const matches = needed.every(term =>
+        video._searchWords.some(word => word.startsWith(term)) ||
+        (CJK.test(term) && video._searchText.includes(term))
+      );
+
+      if (!matches) return;
+
+      if (phrase && ` ${video._searchText} `.includes(` ${phrase} `)) {
+        exact.push(video);
+      } else {
+        related.push(video);
+      }
+    });
+
+    return { list: [...exact, ...related], exact: exact.length };
+  }
 
   function makeChip(label, count = null) {
     const button = document.createElement("button");
@@ -1500,19 +1871,19 @@
       filters.appendChild(makeChip(name, counts.get(name) || 0));
     });
 
-    filters.appendChild(makeChip("Other", counts.get("Other") || 0));
+    if (categories.length) {
+      filters.appendChild(makeChip("Other", counts.get("Other") || 0));
+    }
 
     // A search looks through every video; otherwise the chip decides.
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const search = query ? runSearch(query) : null;
+    const terms = search ? [query] : [];
 
-    const selected = [...videos.values()].filter(video => {
-      if (terms.length) {
-        const text = `${video.title} ${video.channel}`.toLowerCase();
-        return terms.every(term => text.includes(term));
-      }
-
-      return selectedCategory === "All" || video.category === selectedCategory;
-    });
+    const selected = search
+      ? search.list
+      : [...videos.values()].filter(video =>
+          selectedCategory === "All" || video.category === selectedCategory
+        );
 
     if (!selected.length) {
       const empty = document.createElement("p");
@@ -1556,7 +1927,7 @@
         .filter(Boolean)
         .join(" · ");
 
-      details.append(title, meta);
+      details.append(title, meta, createMenuButton(video, details));
       card.append(image, details);
       fragment.appendChild(card);
     });
@@ -1566,7 +1937,13 @@
     let message =
       `${selected.length} videos shown · ${videos.size} collected`;
 
-    if (terms.length) message += ` · searching “${query}”`;
+    if (search) {
+      message += ` · searching “${query}”`;
+
+      if (search.exact && search.exact < search.list.length) {
+        message += ` (${search.exact} contain the exact phrase, listed first)`;
+      }
+    }
 
     if (loading) {
       message += " · Indexing the rest in the background";
@@ -1580,6 +1957,62 @@
     }
 
     setStatus(message);
+    updateDiagnosticButton();
+  }
+
+  // Shows a button that copies non-private troubleshooting info (no video
+  // titles, no cookie values) whenever something went wrong.
+  function diagnosticText() {
+    return JSON.stringify({
+      build: BUILD,
+      error: loadError,
+      collected: videos.size,
+      reportedByYouTube: reportedCount,
+      fullLoaded,
+      ...diag,
+      cookiesPresent: {
+        SAPISID: Boolean(getCookie("SAPISID")),
+        "1PAPISID": Boolean(getCookie("__Secure-1PAPISID")),
+        "3PAPISID": Boolean(getCookie("__Secure-3PAPISID"))
+      },
+      userAgent: navigator.userAgent,
+      language: navigator.language,
+      page: location.pathname + location.search
+    }, null, 1);
+  }
+
+  function updateDiagnosticButton() {
+    const root = document.getElementById("watchwise-root");
+    const status = root?.querySelector(".ww-status");
+    if (!status) return;
+
+    let button = root.querySelector(".ww-diag");
+
+    if (!loadError) {
+      if (button) button.remove();
+      return;
+    }
+
+    if (button) return;
+
+    button = document.createElement("button");
+    button.className = "ww-view-btn ww-diag";
+    button.type = "button";
+    button.textContent = "Copy diagnostic info";
+    button.style.marginTop = "8px";
+
+    button.addEventListener("click", async () => {
+      const text = diagnosticText();
+
+      try {
+        await navigator.clipboard.writeText(text);
+        button.textContent = "Copied. Paste it to the developer.";
+      } catch {
+        window.prompt("Copy this and send it to the developer:", text);
+      }
+    });
+
+    status.after(button);
   }
 
   // --------------------------------
@@ -1598,6 +2031,7 @@
     const run = runId;
     loading = true;
     let pages = 0;
+    let emptyPages = 0;
 
     try {
       while (continuation && pages < MAX_PAGES && run === runId) {
@@ -1607,9 +2041,15 @@
         if (run !== runId) return;
 
         if (videos.size <= previousCount) {
-          throw new Error(
-            "The next playlist page did not add any new videos."
-          );
+          emptyPages++;
+
+          if (continuation && emptyPages >= 3) {
+            throw new Error(
+              "Several playlist pages in a row added no new videos."
+            );
+          }
+        } else {
+          emptyPages = 0;
         }
 
         pages++;
@@ -1676,7 +2116,8 @@
     } catch (error) {
       if (run !== runId) return;
       console.error("WatchWise indexing error:", error);
-      loadError = error.message;
+      loadError = `Stopped at ${videos.size} videos: ${error.message}`;
+      diag.error = error.message;
     } finally {
       if (run === runId) {
         loading = false;
@@ -1695,62 +2136,111 @@
     const root = createInterface();
     if (!root) return;
 
+    // Switched off: leave YouTube's own list alone and do no work.
+    if (!enabled) return;
+
     const run = runId;
 
     try {
-      let data = window.ytInitialData;
+      let loaded = false;
+      const sourceErrors = [];
 
-      for (let i = 0; !data && i < 20; i++) {
-        await sleep(300);
-        data = window.ytInitialData;
+      const sources = [
+        ["API", fetchFirstPage],
+        ["page HTML", fetchPageHtmlData],
+        ["page data", async () => {
+          let data = window.ytInitialData;
+
+          for (let i = 0; !data && i < 20; i++) {
+            await sleep(300);
+            data = window.ytInitialData;
+          }
+
+          // Only trust page data that belongs to Watch Later.
+          if (data && !/list=WL|"playlistId":"WL"/.test(JSON.stringify(data))) {
+            throw new Error("page data is not for Watch Later");
+          }
+
+          return data;
+        }]
+      ];
+
+      for (const [name, load] of sources) {
+        try {
+          const data = await load();
+          if (run !== runId) return;
+
+          if (data && readInitialPlaylist(data)) {
+            loaded = true;
+            diag.firstPageSource = name;
+            log("WatchWise first page source:", name);
+            break;
+          }
+
+          sourceErrors.push(`${name}: no videos found`);
+        } catch (error) {
+          if (run !== runId) return;
+          sourceErrors.push(`${name}: ${error.message}`);
+          console.warn(`WatchWise first page (${name}) failed:`, error.message);
+        }
       }
 
-      if (run !== runId) return;
+      diag.sourceErrors = sourceErrors;
 
-      if (!data) {
-        throw new Error("YouTube page data was unavailable.");
-      }
-
-      if (!readInitialPlaylist(data)) {
+      if (!loaded) {
         throw new Error(
-          "No Watch Later videos were found in YouTube's page data."
+          "Could not read your Watch Later playlist (" +
+          sourceErrors.join("; ") + ")."
         );
       }
 
       // Discover categories using the newest sample.
       let pages = 0;
+      let sampleFailed = false;
 
-      while (
-        videos.size < SAMPLE_SIZE &&
-        continuation &&
-        pages < 20
-      ) {
-        await fetchNextPage();
+      try {
+        while (
+          videos.size < SAMPLE_SIZE &&
+          continuation &&
+          pages < 20
+        ) {
+          await fetchNextPage();
+          if (run !== runId) return;
+          pages++;
+        }
+      } catch (error) {
         if (run !== runId) return;
-        pages++;
+
+        // Keep what was loaded instead of showing nothing.
+        console.error("WatchWise paging error:", error);
+        sampleFailed = true;
+        diag.error = error.message;
+        loadError =
+          `Showing ${videos.size} videos; loading the rest failed: ${error.message}`;
       }
 
       const sample = [...videos.values()].slice(0, SAMPLE_SIZE);
 
-      if (sample.length < 15) {
-        throw new Error(
-          `Only ${sample.length} videos were retrieved. ` +
-          "Not enough to discover topics."
+      if (sample.length >= 15) {
+        setStatus(
+          `Discovering topics from ${sample.length} recent videos...`
         );
+
+        discoverTopics(sample);
+      } else {
+        log("WatchWise: too few videos to discover topics:", sample.length);
+        categories = [];
       }
 
-      setStatus(
-        `Discovering topics from ${sample.length} recent videos...`
-      );
-
-      discoverTopics(sample);
       classifyVideos();
 
       selectedCategory = "All";
       render();
 
       // Continue indexing the rest in the background.
-      if (continuation) {
+      if (sampleFailed) {
+        render();
+      } else if (continuation) {
         loadEntirePlaylist();
       } else {
         fullLoaded = true;
@@ -1761,7 +2251,9 @@
       if (run !== runId) return;
       console.error("WatchWise initialization:", error);
       loadError = error.message;
+      diag.error = error.message;
       setStatus(`Unable to initialize: ${error.message}`);
+      updateDiagnosticButton();
     }
   }
 
@@ -1771,6 +2263,7 @@
 
   function reset() {
     runId++;
+    closeMenu();
 
     nativePlaylist?.classList.remove("ww-native-hidden");
 
@@ -1782,6 +2275,7 @@
     categories = [];
     vocabulary = new Map();
     reportedCount = null;
+    diag = {};
     stats = { skipped: 0, duplicates: 0 };
 
     continuation = null;
