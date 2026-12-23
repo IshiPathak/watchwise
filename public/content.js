@@ -5,7 +5,7 @@
   window.__WATCHWISE_V9__ = true;
 
   // Printed on load so you can confirm Chrome is running this exact file.
-  const BUILD = "1.1.0";
+  const BUILD = "1.1.1";
   const DEBUG = false; // true prints extra console logs and enables WatchWiseDebug.report().
   const log = (...args) => { if (DEBUG) console.log(...args); };
   log("WatchWise build:", BUILD);
@@ -1563,6 +1563,7 @@
     }
 
     syncPowerButton(root);
+    applyTheme();
 
     return root;
   }
@@ -1725,6 +1726,50 @@
   document.addEventListener("keydown", event => {
     if (event.key === "Escape") closeMenu();
   });
+
+  // --------------------------------
+  // THEME (light / dark, following YouTube)
+  // --------------------------------
+
+  function detectTheme() {
+    if (document.documentElement.hasAttribute("dark")) return "dark";
+
+    // Otherwise judge by the page's real background color.
+    try {
+      const element = document.querySelector("ytd-app") || document.body;
+      const match = getComputedStyle(element).backgroundColor
+        .match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+
+      if (match && (match[4] === undefined || Number(match[4]) > 0.5)) {
+        const brightness =
+          (Number(match[1]) * 299 +
+           Number(match[2]) * 587 +
+           Number(match[3]) * 114) / 1000;
+
+        return brightness < 128 ? "dark" : "light";
+      }
+    } catch {
+      // Fall through to the browser setting.
+    }
+
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+
+  function applyTheme() {
+    const root = document.getElementById("watchwise-root");
+    if (root) root.dataset.theme = detectTheme();
+  }
+
+  // YouTube toggles the "dark" attribute when you change theme.
+  new MutationObserver(applyTheme).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["dark"]
+  });
+
+  window.matchMedia?.("(prefers-color-scheme: dark)")
+    .addEventListener?.("change", applyTheme);
 
   // --------------------------------
   // ON / OFF SWITCH
